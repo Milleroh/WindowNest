@@ -23,10 +23,10 @@ func getFrame(_ e: AXUIElement) -> CGRect? {
           AXValueGetValue(y as! AXValue,.cgSize,&s) else { return nil }
     return CGRect(origin:p,size:s)
 }
-func scan(_ displays: [Screen]) -> [(Window,AXUIElement)] {
+func scan(_ displays: [Screen], allowed: Set<String>) -> [(Window,AXUIElement)] {
     var result = [(Window,AXUIElement)]()
-    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-        guard let id = app.bundleIdentifier, app.processIdentifier != getpid() else { continue }
+    for app in WindowAccess.running() {
+        guard let id = app.bundleIdentifier, allowed.contains(id), WindowAccess.allowed(id) else { continue }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root,0.35)
         guard let list = readAX(root,"AXWindows") as? [AXUIElement] else { continue }
@@ -87,15 +87,40 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             prefs.set(true,forKey:"introduced")
             let alert = NSAlert()
             alert.messageText = "窗巢已在菜单栏运行"
-            alert.informativeText = "点击菜单栏的小屋图标保存和恢复布局。请在系统设置的辅助功能中允许窗巢调整窗口。窗口标题和位置仅保存在本机。"
-            alert.addButton(withTitle:"打开辅助功能设置")
-            alert.addButton(withTitle:"稍后")
+            alert.informativeText = "点击菜单栏的小屋图标保存和恢复布局。请在小屋菜单的「窗口权限」中选择要管理的应用。窗口标题和位置仅保存在本机。"
+            alert.addButton(withTitle:"知道了")
             NSApp.activate(ignoringOtherApps:true)
-            if alert.runModal() == .alertFirstButtonReturn { permission() }
+            alert.runModal()
         }
     }
     @objc func permission() {
         NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+    @objc func requestAccess(_ item:NSMenuItem) {
+        guard #available(macOS 27.3, *), let id = item.representedObject as? String else { return }
+        WindowAccess.request(id)
+        message = "在「窗口权限」中查看授权状态"
+    }
+    func accessMenu() -> NSMenu {
+        let sub = NSMenu()
+        if #available(macOS 27.3, *) {
+            sub.addItem(withTitle:"已勾选的应用可以管理，点击其他应用申请授权",action:nil,keyEquivalent:"")
+            var seen = Set<String>()
+            for app in WindowAccess.running().sorted(by:{ ($0.localizedName ?? "") < ($1.localizedName ?? "") }) {
+                guard let id = app.bundleIdentifier, seen.insert(id).inserted else { continue }
+                let ok = WindowAccess.allowed(id)
+                let item = sub.addItem(withTitle:app.localizedName ?? id,action:ok ? nil : #selector(requestAccess),keyEquivalent:"")
+                item.target = self
+                item.representedObject = id
+                item.toolTip = id
+                item.state = ok ? .on : .off
+            }
+            sub.addItem(.separator())
+        } else {
+            sub.addItem(withTitle:AXIsProcessTrusted() ? "已授权" : "尚未授权",action:nil,keyEquivalent:"")
+        }
+        sub.addItem(withTitle:"打开系统权限设置…",action:#selector(permission),keyEquivalent:"").target = self
+        return sub
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -108,7 +133,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ds = screens(), key = setupKey(ds)
         _ = add("窗巢   ·   \(ds.count) 块屏幕")
         _ = add(message)
-        if !AXIsProcessTrusted() { _ = add("授权辅助功能…",#selector(permission)) }
+        add("窗口权限").submenu = accessMenu()
         menu.addItem(.separator())
         _ = add("保存当前布局…",busy || damaged ? nil : #selector(save))
         if prefs.data(forKey:"previousLayouts") != nil {
@@ -154,10 +179,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dialog = true
         defer { dialog = false }
         guard !damaged else { return }
-        guard AXIsProcessTrusted() else { permission(); return }
+        let allowed = WindowAccess.targets(nil)
+        guard !allowed.isEmpty else {
+            message = "请先在「窗口权限」中授权应用"
+            let note = NSAlert()
+            note.messageText = "还没有可管理的应用"
+            note.informativeText = "打开要保存的应用，再从小屋菜单的「窗口权限」中授权。原有布局未更改。"
+            note.addButton(withTitle:"知道了")
+            NSApp.activate(ignoringOtherApps:true)
+            note.runModal()
+            return
+        }
         let alert = NSAlert()
         alert.messageText = "保存当前布局"
-        alert.informativeText = "同一屏幕组合下，同名布局需确认后才会覆盖。"
+        alert.informativeText = "仅保存已授权应用的普通窗口。同名覆盖前会再次确认。"
         let field = NSTextField(string:"布局 \(layouts.count+1)")
         field.frame = NSRect(x:0,y:0,width:260,height:24)
         alert.accessoryView = field
@@ -170,6 +205,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ds = screens(), key = setupKey(ds)
         guard !ds.isEmpty else { return }
         if let old = layouts.first(where:{$0.name == name && $0.setup == key}) {
+            guard Set(old.windows.map(\.app)).isSubset(of:allowed) else {
+                message = "原布局包含未运行或未授权的应用，请另存新名称"
+                return
+            }
             let confirm = NSAlert()
             confirm.messageText = "覆盖「\(old.name)」的 \(old.windows.count) 个窗口？"
             confirm.addButton(withTitle:"取消")
@@ -181,7 +220,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         message = "正在读取窗口…"
         let generation = revision
         worker.async { [self] in
-            let windows = scan(ds).map{$0.0}
+            let windows = scan(ds,allowed:allowed).map{$0.0}
             DispatchQueue.main.async { [self] in
                 busy = false
                 guard revision == generation, screens() == ds else { message = "屏幕已变化，请重新保存"; return }
@@ -199,18 +238,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func apply(_ l:Layout, automatic:Bool = false) {
         guard !busy, !dialog else { return }
-        guard AXIsProcessTrusted() else { message = "需要辅助功能权限"; return }
+        let allowed = WindowAccess.targets(Set(l.windows.map(\.app)))
+        guard !allowed.isEmpty else { message = "请在「窗口权限」中授权布局里的应用"; return }
         let ds = screens()
         guard l.setup == setupKey(ds) else { return }
         let generation = revision
         busy = true
         message = "正在恢复「\(l.name)」…"
         worker.async { [self] in
-            let live = scan(ds)
+            let live = scan(ds,allowed:allowed)
             var count = 0
             for (w,j) in match(l.windows,live.map{$0.0}) {
                 let e = live[j].1
-                guard let f = w.target(ds) else { continue }
+                guard WindowAccess.allowed(w.app), let f = w.target(ds) else { continue }
                 if let doc = w.document, !doc.isEmpty {
                     guard readAX(e,"AXDocument") as? String == doc else { continue }
                 } else if readAX(e,"AXTitle") as? String != w.title { continue }
